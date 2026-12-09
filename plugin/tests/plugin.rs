@@ -64,6 +64,9 @@ impl Bus for Apps {
     async fn invoked(&self, id: u32, action: &str) {
         self.told.lock().unwrap().push(format!("invoked {id} {action}"));
     }
+    async fn replied(&self, id: u32, text: &str) {
+        self.told.lock().unwrap().push(format!("replied {id} {text}"));
+    }
 }
 
 fn question(r#type: &str) -> Event {
@@ -170,7 +173,7 @@ fn a_long_body_is_cut() {
 #[test]
 fn do_not_disturb_quiets_all_but_the_critical() {
     let mut s = Store::new(10);
-    s.set_dnd(true);
+    s.set_dnd(true, None);
     let calm = s.raise(mail("a"), 1).id;
     let loud = s.raise(Incoming { urgency: Urgency::Critical, ..mail("b") }, 2).id;
     assert!(s.get(calm).unwrap().quiet);
@@ -305,4 +308,47 @@ async fn without_a_server_an_action_cannot_be_invoked_and_the_record_says_why() 
     let answer = json_of(&core.take()[0], 1);
     assert_eq!(answer["server"]["held"], false);
     assert_eq!(answer["server"]["line"], "the session's bus cannot be reached: no socket");
+}
+
+#[tokio::test]
+async fn a_notification_that_takes_a_reply_is_answered_with_text() {
+    let (core, apps, n) = plugin();
+    let chat = Incoming {
+        app: "Telegram".into(),
+        actions: vec![("default".into(), "Open".into()), ("inline-reply".into(), "Reply".into())],
+        reply_placeholder: Some("Write a message".into()),
+        ..mail("Anna")
+    };
+    let id = raise(&core, &n, chat).await;
+    let plain = raise(&core, &n, mail("b")).await;
+    let record = n.record();
+    let first = &record["notifications"][1];
+    assert_eq!(first["reply"], json!({ "label": "Reply", "placeholder": "Write a message" }));
+    assert_eq!(first["actions"], json!([]), "the reply is not offered as an action as well");
+    assert_eq!(record["notifications"][0]["reply"], Value::Null);
+    core.take();
+    handle(&core, &command(REPLY, json!({ "id": id, "text": "  on my way " })), &n).await.unwrap();
+    assert_eq!(apps.take(), vec![format!("replied {id} on my way"), format!("closed {id} Dismissed")]);
+    handle(&core, &command(REPLY, json!({ "id": plain, "text": "hi" })), &n).await.unwrap();
+    assert_eq!(core.take()[1], format!("ack Failed: not_found: notification {plain} cannot be answered with text"));
+    handle(&core, &command(REPLY, json!({ "id": plain, "text": "  " })), &n).await.unwrap();
+    assert_eq!(core.take()[0], "ack Failed: invalid: a reply says something");
+}
+
+#[tokio::test]
+async fn do_not_disturb_for_a_while_ends_on_its_own() {
+    let (core, _apps, n) = plugin();
+    handle(&core, &command(DND_SET, json!({ "on": true, "minutes": 60 })), &n).await.unwrap();
+    assert_eq!(core.take()[0], "ack Done: do-not-disturb on for 60 minutes");
+    let until = n.record()["dnd_until"].as_u64().unwrap();
+    assert!(!n.store.lock().unwrap().dnd_ended(until - 1));
+    assert!(n.store.lock().unwrap().dnd_ended(until));
+    let record = n.record();
+    assert_eq!((record["dnd"].clone(), record["dnd_until"].clone()), (json!(false), Value::Null));
+    handle(&core, &command(DND_SET, json!({ "on": true, "until": 5 })), &n).await.unwrap();
+    assert_eq!(core.take()[0], "ack Failed: invalid: until is already past");
+    // Turned off, no end is kept.
+    handle(&core, &command(DND_SET, json!({ "on": true, "minutes": 5 })), &n).await.unwrap();
+    handle(&core, &command(DND_SET, json!({ "on": false })), &n).await.unwrap();
+    assert_eq!(n.record()["dnd_until"], Value::Null);
 }

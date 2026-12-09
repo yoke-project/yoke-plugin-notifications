@@ -20,7 +20,7 @@ use zbus::names::BusName;
 use zbus::Connection;
 use zvariant::OwnedValue;
 
-use crate::store::{Incoming, Reason, Store, Urgency};
+use crate::store::{Incoming, Reason, Store, Urgency, REPLY_ACTION};
 
 pub const NAME: &str = "org.freedesktop.Notifications";
 pub const PATH: &str = "/org/freedesktop/Notifications";
@@ -44,6 +44,8 @@ pub trait Bus: Send + Sync + 'static {
     async fn closed(&self, id: u32, reason: Reason);
     /// A person picked one of a notification's actions.
     async fn invoked(&self, id: u32, action: &str);
+    /// A person answered a notification with text.
+    async fn replied(&self, id: u32, text: &str);
 }
 
 fn now_ms() -> u64 {
@@ -82,7 +84,7 @@ async fn emit_closed(conn: &Connection, id: u32, reason: Reason) {
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Daemon {
     async fn get_capabilities(&self) -> Vec<String> {
-        ["actions", "body", "persistence"].iter().map(|s| s.to_string()).collect()
+        ["actions", "body", "persistence", REPLY_ACTION].iter().map(|s| s.to_string()).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -109,6 +111,7 @@ impl Daemon {
             desktop_entry: text(&hints, "desktop-entry"),
             category: text(&hints, "category"),
             image: text(&hints, "image-path").or_else(|| text(&hints, "image_path")),
+            reply_placeholder: text(&hints, "x-kde-reply-placeholder-text"),
             transient: flag(&hints, "transient"),
             resident: flag(&hints, "resident"),
             expire_ms: expire_timeout.max(-1),
@@ -159,6 +162,9 @@ impl Bus for Server {
     }
     async fn invoked(&self, id: u32, action: &str) {
         let _ = self.conn.emit_signal(None::<BusName>, PATH, NAME, "ActionInvoked", &(id, action)).await;
+    }
+    async fn replied(&self, id: u32, text: &str) {
+        let _ = self.conn.emit_signal(None::<BusName>, PATH, NAME, "NotificationReplied", &(id, text)).await;
     }
 }
 

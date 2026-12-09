@@ -7,13 +7,13 @@ browser — come to it, and an interface shows them, dismisses them and answers 
 | | |
 | --- | --- |
 | questions | `notifications.list` (the server's state, do-not-disturb, how many are unseen, and every notification held, newest first, with its sequence) |
-| commands | `notifications.dismiss` `{id}`, `notifications.dismiss.all` `{app?}`, `notifications.invoke` `{id, action?}`, `notifications.seen` `{}`, `notifications.dnd.set` `{on}` |
+| commands | `notifications.dismiss` `{id}`, `notifications.dismiss.all` `{app?}`, `notifications.invoke` `{id, action?}`, `notifications.seen` `{}`, `notifications.dnd.set` `{on, minutes? \| until?}`, `notifications.reply` `{id, text}` |
 | streams | `notifications.list`: the whole record at every change |
 | occurrences | `notifications.received` (10, 30 when critical): one came — the application and the urgency, never its text |
 
 Every payload is JSON and states `schema`; a question takes `{}`. A notification carries its `id`, `app`,
 `desktop_entry`, `icon`, `image`, `summary`, `body`, `default_action`, `actions` (`{key, label}`),
-`urgency` (`low`, `normal`, `critical`), `category`, `at`, `expire_ms` (`null` for the server's choice, 0 for
+`reply` (`{label, placeholder}` where it takes a reply, otherwise `null`), `urgency` (`low`, `normal`, `critical`), `category`, `at`, `expire_ms` (`null` for the server's choice, 0 for
 never), `transient`, `resident`, `seen` and `quiet`.
 
 **A notification is kept until it is dismissed**, closed by its application, or pushed out past `--keep`
@@ -26,7 +26,15 @@ closes the notification as dismissed unless the application marked it `resident`
 `default`, the notification's own click.
 
 **Do-not-disturb** keeps every notification and marks those raised under it `quiet`, critical ones apart:
-an interface lists them and does not put them over the screen.
+an interface lists them and does not put them over the screen. It holds until turned off, or for
+`minutes`, or until `until` (milliseconds since the epoch), and then ends on its own; the record says when
+as `dnd_until`.
+
+**A reply is text an application asked for**, as KDE's and GNOME's servers have it: the server offers the
+capability `inline-reply`, an application offers the action `inline-reply` (its label, and the hint
+`x-kde-reply-placeholder-text` for the empty field), and `notifications.reply` says the text back with the
+signal `NotificationReplied`, then closes the notification as dismissed. The action is not listed among
+`actions`, but as `reply`.
 
 **A notification's text is a person's correspondence.** It travels on the stream and in the answer, which
 are not kept; the occurrence, which the log store keeps, says only which application and how urgent.

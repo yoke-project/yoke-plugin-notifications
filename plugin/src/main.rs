@@ -41,8 +41,14 @@ async fn main() {
     }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("notifications listens for SIGTERM");
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
+            _ = tick.tick() => {
+                if let Err(err) = notes.tick(unit.as_ref()).await {
+                    eprintln!("notifications: {err}");
+                }
+            },
             event = unit.next() => match event {
                 None | Some(Event::Ended(_)) => return,
                 Some(Event::Activated(a)) => {

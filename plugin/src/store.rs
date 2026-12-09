@@ -9,6 +9,11 @@ use serde_json::{json, Value};
 /// The longest summary and body kept, in characters; the rest is cut.
 pub const SUMMARY_MAX: usize = 512;
 pub const BODY_MAX: usize = 4096;
+/// The action an application offers to be answered with text: the server says the text back with the
+/// signal `NotificationReplied`, as KDE's and GNOME's servers do.
+pub const REPLY_ACTION: &str = "inline-reply";
+/// The longest reply passed on, in characters.
+pub const REPLY_MAX: usize = 4096;
 
 /// Why a notification was closed, as the freedesktop protocol numbers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +62,8 @@ pub struct Incoming {
     pub desktop_entry: Option<String>,
     pub category: Option<String>,
     pub image: Option<String>,
+    /// The hint `x-kde-reply-placeholder-text`: what the reply's field says while empty.
+    pub reply_placeholder: Option<String>,
     pub transient: bool,
     pub resident: bool,
     /// As the application asks: -1 the server's choice, 0 never, otherwise milliseconds.
@@ -76,6 +83,7 @@ impl Default for Incoming {
             desktop_entry: None,
             category: None,
             image: None,
+            reply_placeholder: None,
             transient: false,
             resident: false,
             expire_ms: -1,
@@ -115,8 +123,13 @@ impl Notification {
             "summary": i.summary,
             "body": i.body,
             "default_action": i.actions.iter().any(|(k, _)| k == "default"),
-            "actions": i.actions.iter().filter(|(k, _)| k != "default")
+            "actions": i.actions.iter().filter(|(k, _)| k != "default" && k != REPLY_ACTION)
                 .map(|(k, l)| json!({ "key": k, "label": l })).collect::<Vec<_>>(),
+            // Answered with a line of text, where the application offers it (KDE's inline-reply).
+            "reply": i.actions.iter().find(|(k, _)| k == REPLY_ACTION).map(|(_, label)| json!({
+                "label": label,
+                "placeholder": text(&i.reply_placeholder),
+            })),
             "urgency": i.urgency.as_str(),
             "category": text(&i.category),
             "at": self.at,
@@ -143,6 +156,9 @@ pub struct Raised {
 pub struct Store {
     pub keep: usize,
     pub dnd: bool,
+    /// When do-not-disturb ends on its own, in milliseconds since the epoch; `None` while it holds until
+    /// turned off.
+    pub dnd_until: Option<u64>,
     pub sequence: u64,
     next_id: u32,
     next_generation: u64,
@@ -152,7 +168,7 @@ pub struct Store {
 
 impl Store {
     pub fn new(keep: usize) -> Store {
-        Store { keep: keep.max(1), dnd: false, sequence: 0, next_id: 1, next_generation: 1, list: vec![] }
+        Store { keep: keep.max(1), dnd: false, dnd_until: None, sequence: 0, next_id: 1, next_generation: 1, list: vec![] }
     }
 
     pub fn list(&self) -> &[Notification] {
@@ -241,12 +257,23 @@ impl Store {
         any
     }
 
-    pub fn set_dnd(&mut self, on: bool) -> bool {
-        if self.dnd == on {
+    /// Do-not-disturb on or off; on, until a time or until turned off. Says whether anything changed.
+    pub fn set_dnd(&mut self, on: bool, until: Option<u64>) -> bool {
+        let until = if on { until } else { None };
+        if self.dnd == on && self.dnd_until == until {
             return false;
         }
         self.dnd = on;
+        self.dnd_until = until;
         self.changed();
         true
+    }
+
+    /// Ends do-not-disturb whose time came; says whether it did.
+    pub fn dnd_ended(&mut self, now: u64) -> bool {
+        match self.dnd_until {
+            Some(until) if self.dnd && now >= until => self.set_dnd(false, None),
+            _ => false,
+        }
     }
 }

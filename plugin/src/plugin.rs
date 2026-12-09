@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
 use crate::backend::{Bus, Said};
-use crate::store::{Reason, Store, Urgency};
+use crate::store::{Reason, Store, Urgency, REPLY_ACTION, REPLY_MAX};
 
 pub const PLUGIN: &str = "com.yoke.notifications";
 /// The format every answer, frame and detail states as `schema`.
@@ -35,7 +35,8 @@ pub const DISMISS_ALL: &str = "notifications.dismiss.all";
 pub const INVOKE: &str = "notifications.invoke";
 pub const SEEN: &str = "notifications.seen";
 pub const DND_SET: &str = "notifications.dnd.set";
-pub const COMMANDS: [&str; 5] = [DISMISS, DISMISS_ALL, INVOKE, SEEN, DND_SET];
+pub const REPLY: &str = "notifications.reply";
+pub const COMMANDS: [&str; 6] = [DISMISS, DISMISS_ALL, INVOKE, SEEN, DND_SET, REPLY];
 
 pub const RECEIVED: &str = "notifications.received";
 pub const OCCURRENCES: [&str; 1] = [RECEIVED];
@@ -159,6 +160,19 @@ fn default_action() -> String {
 #[serde(deny_unknown_fields)]
 pub struct DndInput {
     pub on: bool,
+    /// On until this time, in milliseconds since the epoch; or for so many minutes from now. Neither: until
+    /// turned off.
+    #[serde(default)]
+    pub until: Option<u64>,
+    #[serde(default)]
+    pub minutes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyInput {
+    pub id: u32,
+    pub text: String,
 }
 
 fn now_ms() -> u64 {
@@ -246,6 +260,7 @@ impl Notifications {
             "at": now_ms(),
             "server": { "held": server.held, "line": server.line },
             "dnd": store.dnd,
+            "dnd_until": store.dnd_until,
             "unseen": store.unseen(),
             "notifications": store.list().iter().map(|n| n.json()).collect::<Vec<_>>(),
         })
@@ -278,6 +293,12 @@ impl Notifications {
         let detail = json!({ "schema": SCHEMA, "line": line, "id": id, "app": app, "urgency": urgency.as_str() });
         let severity = if urgency == Urgency::Critical { 30 } else { 10 };
         published.and(u.report(RECEIVED, severity, &line, detail).await)
+    }
+
+    /// Ends do-not-disturb whose time came, and publishes the change. Called every few seconds.
+    pub async fn tick(&self, u: &impl Acts) -> Result<(), yoke_sdk::base::Error> {
+        let ended = self.store.lock().unwrap().dnd_ended(now_ms());
+        if ended { self.publish(u).await } else { Ok(()) }
     }
 
     /// The stream was activated: it is given the present record at once.
@@ -354,8 +375,45 @@ impl Notifications {
             }
             DND_SET => {
                 let i: DndInput = input(command, payload)?;
-                self.store.lock().unwrap().set_dnd(i.on);
-                Ok(format!("do-not-disturb {}", if i.on { "on" } else { "off" }))
+                let now = now_ms();
+                let until = match (i.until, i.minutes) {
+                    (Some(_), Some(_)) => return Err(Error::Invalid("until and minutes are one or the other".into())),
+                    (Some(at), None) if at <= now => return Err(Error::Invalid("until is already past".into())),
+                    (Some(at), None) => Some(at),
+                    (None, Some(0)) => return Err(Error::Invalid("minutes is at least 1".into())),
+                    (None, Some(m)) => Some(now + m * 60_000),
+                    (None, None) => None,
+                };
+                self.store.lock().unwrap().set_dnd(i.on, until);
+                Ok(match (i.on, until) {
+                    (false, _) => "do-not-disturb off".into(),
+                    (true, None) => "do-not-disturb on".into(),
+                    (true, Some(at)) => format!("do-not-disturb on for {} minutes", (at - now).div_ceil(60_000)),
+                })
+            }
+            REPLY => {
+                let i: ReplyInput = input(command, payload)?;
+                let text = i.text.trim();
+                if text.is_empty() {
+                    return Err(Error::Invalid("a reply says something".into()));
+                }
+                if text.chars().count() > REPLY_MAX {
+                    return Err(Error::Invalid(format!("a reply is at most {REPLY_MAX} characters")));
+                }
+                let bus = self.bus().ok_or_else(|| Error::Unavailable("the server does not serve: no application can be told".into()))?;
+                {
+                    let store = self.store.lock().unwrap();
+                    let n = store.get(i.id).ok_or_else(|| missing(i.id))?;
+                    if !n.incoming.actions.iter().any(|(k, _)| k == REPLY_ACTION) {
+                        return Err(Error::NotFound(format!("notification {} cannot be answered with text", i.id)));
+                    }
+                }
+                bus.replied(i.id, text).await;
+                // Answered, the notification is done with, as an action taken is.
+                if self.store.lock().unwrap().close(i.id).is_some() {
+                    bus.closed(i.id, Reason::Dismissed).await;
+                }
+                Ok(format!("notification {} answered", i.id))
             }
             other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
         }

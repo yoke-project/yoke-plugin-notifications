@@ -10,6 +10,7 @@ commands:
   - id: notifications.invoke
   - id: notifications.seen
   - id: notifications.dnd.set
+  - id: notifications.reply
 queries:
   - id: notifications.list
 occurrences:
@@ -33,6 +34,9 @@ capabilities:
   - name: command.notifications.dnd.set.accept
     governs:
       command: notifications.dnd.set
+  - name: command.notifications.reply.accept
+    governs:
+      command: notifications.reply
   - name: stream.notifications.list.publish
     governs:
       stream: notifications.list
